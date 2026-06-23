@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>World TV</title>
+<style>
+  :root{--bg:#0b0e14;--card:#151a24;--line:#222a38;--cyan:#67E8F9;--mut:#8b97a8;--txt:#eef2f7}
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:var(--bg);color:var(--txt);font-family:system-ui,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+  header{position:sticky;top:0;z-index:5;background:rgba(11,14,20,.96);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:12px 14px}
+  .row{display:flex;gap:8px;align-items:center}
+  .brand{font-weight:800;letter-spacing:-.5px;font-size:18px;margin-right:auto}
+  .brand b{color:var(--cyan)}
+  input,select{background:var(--card);border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:10px 12px;font-size:15px;width:100%}
+  .filters{display:flex;gap:8px;margin-top:8px}
+  .filters select{flex:1}
+  #count{color:var(--mut);font-size:12px;padding:8px 14px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px;padding:4px 12px 90px}
+  .ch{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 8px;text-align:center;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:6px;transition:transform .1s,border-color .1s}
+  .ch:active{transform:scale(.96);border-color:var(--cyan)}
+  .ch .lg{width:54px;height:42px;object-fit:contain;background:#fff;border-radius:8px;padding:3px}
+  .ch .nm{font-size:11px;line-height:1.2;color:var(--txt);max-height:28px;overflow:hidden}
+  .ch .co{font-size:10px;color:var(--mut)}
+  /* player */
+  #player{position:fixed;inset:0;z-index:20;background:#000;display:none;flex-direction:column}
+  #player.on{display:flex}
+  #pbar{display:flex;align-items:center;gap:10px;padding:10px 12px;background:#0b0e14;border-bottom:1px solid var(--line)}
+  #ptitle{font-weight:700;font-size:15px;margin-right:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .btn{background:var(--card);border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:9px 14px;font-size:14px;font-weight:600;cursor:pointer;white-space:nowrap}
+  .btn.cast{background:var(--cyan);color:#06121a;border-color:var(--cyan)}
+  #video{flex:1;width:100%;background:#000}
+  #pmsg{color:var(--mut);font-size:13px;padding:10px 14px;text-align:center}
+  google-cast-launcher{width:30px;height:30px;cursor:pointer;--connected-color:#67E8F9;--disconnected-color:#fff}
+  .hint{color:var(--mut);font-size:12px;padding:0 14px 14px;line-height:1.5}
+</style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <div class="brand">World<b>TV</b></div>
+      <google-cast-launcher id="castIcon" title="Cast"></google-cast-launcher>
+    </div>
+    <input id="search" placeholder="Search channels…" autocomplete="off" style="margin-top:8px">
+    <div class="filters">
+      <select id="country"><option value="">All countries</option></select>
+      <select id="category"><option value="">All categories</option></select>
+    </div>
+  </header>
+  <div id="count">Loading channels…</div>
+  <div class="grid" id="grid"></div>
+  <div class="hint">Free public live-TV streams from iptv-org. Tap a channel to play, then hit Cast to send it to your TV. Some streams are dead or won't cast — that's the nature of free public streams.</div>
+
+  <div id="player">
+    <div id="pbar">
+      <div id="ptitle">—</div>
+      <button class="btn cast" id="castBtn">Cast</button>
+      <button class="btn" id="closeBtn">Close</button>
+    </div>
+    <video id="video" controls autoplay playsinline></video>
+    <div id="pmsg"></div>
+  </div>
+
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+<script>
+const API='https://iptv-org.github.io/api/';
+let CHANNELS=[], COUNTRIES={}, CATEGORIES={}, LIST=[], hls=null, currentUrl=null;
+
+const $=s=>document.querySelector(s);
+const grid=$('#grid'), countEl=$('#count');
+
+async function jget(f){const r=await fetch(API+f);if(!r.ok)throw new Error(f);return r.json();}
+
+async function boot(){
+  try{
+    const [streams, channels, countries, categories, logos] = await Promise.all(
+      ['streams.json','channels.json','countries.json','categories.json','logos.json'].map(jget));
+    countries.forEach(c=>COUNTRIES[c.code]={name:c.name,flag:c.flag||''});
+    categories.forEach(c=>CATEGORIES[c.id]=c.name);
+    const chById={}; channels.forEach(c=>chById[c.id]=c);
+    const logoBy={}; logos.forEach(l=>{ if(l.channel && !logoBy[l.channel] && l.url) logoBy[l.channel]=l.url; });
+    // one playable stream per channel (first valid http(s) url)
+    const seen={};
+    streams.forEach(s=>{
+      if(!s.channel || seen[s.channel] || !s.url || !/^https?:/.test(s.url)) return;
+      const ch=chById[s.channel]; if(!ch) return;
+      seen[s.channel]=1;
+      CHANNELS.push({id:ch.id,name:ch.name,logo:logoBy[ch.id]||'',country:ch.country||'',
+        cats:ch.categories||[],url:s.url});
+    });
+    CHANNELS.sort((a,b)=>a.name.localeCompare(b.name));
+    fillFilters();
+    apply();
+  }catch(e){ countEl.textContent='Could not load channel list ('+e.message+'). Try again.'; }
+}
+
+function fillFilters(){
+  const cs={}, cats={};
+  CHANNELS.forEach(c=>{ if(c.country)cs[c.country]=1; c.cats.forEach(k=>cats[k]=1); });
+  const csel=$('#country');
+  Object.keys(cs).map(code=>({code,name:(COUNTRIES[code]?.name)||code}))
+    .sort((a,b)=>a.name.localeCompare(b.name))
+    .forEach(o=>{const op=document.createElement('option');op.value=o.code;
+      op.textContent=((COUNTRIES[o.code]?.flag||'')+' '+o.name).trim();csel.appendChild(op);});
+  const catsel=$('#category');
+  Object.keys(cats).map(id=>({id,name:CATEGORIES[id]||id})).sort((a,b)=>a.name.localeCompare(b.name))
+    .forEach(o=>{const op=document.createElement('option');op.value=o.id;op.textContent=o.name;catsel.appendChild(op);});
+}
+
+function apply(){
+  const q=$('#search').value.trim().toLowerCase(), co=$('#country').value, ca=$('#category').value;
+  LIST=CHANNELS.filter(c=>
+    (!q||c.name.toLowerCase().includes(q)) && (!co||c.country===co) && (!ca||c.cats.includes(ca)));
+  render();
+}
+function render(){
+  countEl.textContent=LIST.length.toLocaleString()+' channels'+(LIST.length>400?' (showing first 400 — filter to narrow)':'');
+  const items=LIST.slice(0,400);
+  grid.innerHTML='';
+  const frag=document.createDocumentFragment();
+  items.forEach(c=>{
+    const d=document.createElement('div');d.className='ch';
+    const flag=COUNTRIES[c.country]?.flag||'';
+    d.innerHTML=`<img class="lg" loading="lazy" src="${c.logo||''}" onerror="this.style.visibility='hidden'">
+      <div class="nm">${esc(c.name)}</div><div class="co">${flag} ${c.country||''}</div>`;
+    d.onclick=()=>play(c);
+    frag.appendChild(d);
+  });
+  grid.appendChild(frag);
+}
+function esc(s){return (s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
+
+function play(c){
+  currentUrl=c.url;
+  $('#ptitle').textContent=c.name;
+  $('#pmsg').textContent='';
+  $('#player').classList.add('on');
+  const v=$('#video');
+  if(hls){hls.destroy();hls=null;}
+  if(v.canPlayType('application/vnd.apple.mpegurl')){ v.src=c.url; v.play().catch(()=>{}); }
+  else if(window.Hls && Hls.isSupported()){
+    hls=new Hls({maxBufferLength:20});
+    hls.loadSource(c.url); hls.attachMedia(v);
+    hls.on(Hls.Events.ERROR,(e,d)=>{ if(d.fatal) $('#pmsg').textContent='This stream won\'t play in the browser (dead or blocked). Try Cast — it often works when the browser won\'t.'; });
+  } else { v.src=c.url; }
+}
+function stop(){ if(hls){hls.destroy();hls=null;} const v=$('#video'); v.pause(); v.removeAttribute('src'); v.load(); $('#player').classList.remove('on'); }
+$('#closeBtn').onclick=stop;
+$('#search').oninput=apply; $('#country').onchange=apply; $('#category').onchange=apply;
+
+/* ---- Google Cast ---- */
+window.__onGCastApiAvailable=function(ok){ if(ok){
+  cast.framework.CastContext.getInstance().setOptions({
+    receiverApplicationId: chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
+    autoJoinPolicy: chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED });
+}};
+async function castNow(){
+  if(!window.cast || !cast.framework){ $('#pmsg').textContent='Casting only works in Chrome on Android/desktop with a Chromecast/Google TV.'; return; }
+  try{
+    const ctx=cast.framework.CastContext.getInstance();
+    let session=ctx.getCurrentSession();
+    if(!session){ await ctx.requestSession(); session=ctx.getCurrentSession(); }
+    if(!session){ $('#pmsg').textContent='No cast device selected.'; return; }
+    const media=new chrome.cast.media.MediaInfo(currentUrl,'application/x-mpegurl');
+    media.streamType=chrome.cast.media.StreamType.LIVE;
+    await session.loadMedia(new chrome.cast.media.LoadRequest(media));
+    $('#pmsg').textContent='Casting to your TV ▶';
+  }catch(e){ $('#pmsg').textContent='Cast failed for this stream ('+(e.code||e.message||'error')+'). Many free streams won\'t cast — try another channel.'; }
+}
+$('#castBtn').onclick=castNow;
+
+boot();
+</script>
+<script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
+</body>
+</html>
